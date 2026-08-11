@@ -1,0 +1,368 @@
+// ============================================================
+//  HEXAPOD R1 — SMOOTH SPIDER WALK (RELIABLE VERSION)
+//  Board   : Arduino Nano
+//  PCA1    : 0x60 → Legs 0,1,2 (ch 0-8)
+//  PCA2    : 0x41 → Legs 3,4,5 (ch 9-17)
+//
+//  NO complex IK math — direct smooth angle control
+//  Same writeServo as the calibration code that WORKED
+//
+//  TRIPOD GROUPS:
+//  Group A: legs 0, 2, 4  (swing together)
+//  Group B: legs 1, 3, 5  (swing together)
+// ============================================================
+
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
+
+Adafruit_PWMServoDriver pca1 = Adafruit_PWMServoDriver(0x60);
+Adafruit_PWMServoDriver pca2 = Adafruit_PWMServoDriver(0x41);
+
+// ============================================================
+//  SERVO CONFIG
+// ============================================================
+#define SERVO_MIN_US  500
+#define SERVO_MAX_US  2500
+#define PWM_FREQ      50
+#define OSC_FREQ      25000000
+#define NUM_LEGS      6
+
+// ============================================================
+//  TUNE THESE to adjust walk feel
+// ============================================================
+#define COXA_SWING    22      // degrees coxa swings fwd/back
+#define FEMUR_LIFT    20      // degrees femur lifts during swing
+#define TIBIA_COMP    15      // degrees tibia compensates during lift
+#define FEMUR_STAND   80      // femur standing angle (90=horizontal)
+#define TIBIA_STAND   100     // tibia standing angle (90=straight)
+#define CYCLE_MS      800     // full gait cycle time in ms
+#define STEP_SMOOTH   40      // interpolation steps per half cycle
+
+// ============================================================
+//  SERVO DIRECTION  1=normal  -1=reversed
+//  Right side legs (3,4,5) have coxa mirrored
+//  Flip any joint to -1 if it moves the wrong way
+// ============================================================
+const int8_t DIR[NUM_LEGS][3] = {
+//  coxa  femur  tibia
+  {  1,    1,    1 },   // Leg 0 — L1
+  {  1,    1,    1 },   // Leg 1 — L2
+  {  1,    1,    1 },   // Leg 2 — L3
+  { -1,    1,    1 },   // Leg 3 — R1  (coxa flipped)
+  { -1,    1,    1 },   // Leg 4 — R2  (coxa flipped)
+  { -1,    1,    1 },   // Leg 5 — R3  (coxa flipped)
+};
+
+// ============================================================
+//  TRIM OFFSETS — adjust via serial, paste result into code
+// ============================================================
+float TRIM[NUM_LEGS][3] = {
+  {0, 0, 0},   // Leg 0
+  {0, 0, 0},   // Leg 1
+  {0, 0, 0},   // Leg 2
+  {0, 0, 0},   // Leg 3
+  {0, 0, 0},   // Leg 4
+  {0, 0, 0},   // Leg 5
+};
+
+// ============================================================
+//  STATE
+// ============================================================
+bool walkEnabled = false;
+String inputBuf  = "";
+
+// current angles for smooth interpolation
+float curCoxa[NUM_LEGS];
+float curFemur[NUM_LEGS];
+float curTibia[NUM_LEGS];
+
+// ============================================================
+//  WRITE SERVO — identical to working calibration code
+// ============================================================
+void writeServo(uint8_t leg, uint8_t joint, float angle) {
+  // apply direction and trim
+  float a = 90.0f + (float)DIR[leg][joint] * (angle - 90.0f)
+            + TRIM[leg][joint];
+  a = constrain(a, 4.0f, 176.0f);
+
+  float    us   = SERVO_MIN_US + (a / 180.0f) * (SERVO_MAX_US - SERVO_MIN_US);
+  uint16_t tick = (uint16_t)((us / 1000000.0f) * PWM_FREQ * 4096.0f);
+
+  // ch within the PCA board = (leg mod 3)*3 + joint
+  uint8_t ch = (leg % 3) * 3 + joint;
+
+  if (leg < 3) pca1.setPWM(ch, 0, tick);   // 0x60
+  else         pca2.setPWM(ch, 0, tick);   // 0x41
+}
+
+// ============================================================
+//  SMOOTH MOVE — interpolate one leg from current to target
+// ============================================================
+void smoothLeg(uint8_t leg,
+               float tgtCoxa, float tgtFemur, float tgtTibia,
+               int steps, int stepDelay) {
+  float sc = curCoxa[leg], sf = curFemur[leg], st = curTibia[leg];
+  for (int i = 1; i <= steps; i++) {
+    float t = (float)i / (float)steps;
+    curCoxa[leg]  = sc + t * (tgtCoxa  - sc);
+    curFemur[leg] = sf + t * (tgtFemur - sf);
+    curTibia[leg] = st + t * (tgtTibia - st);
+    writeServo(leg, 0, curCoxa[leg]);
+    writeServo(leg, 1, curFemur[leg]);
+    writeServo(leg, 2, curTibia[leg]);
+    delay(stepDelay);
+  }
+}
+
+// ============================================================
+//  GO HOME — all legs to standing position
+// ============================================================
+void goHome() {
+  Serial.println("Going HOME...");
+  for (int leg = 0; leg < NUM_LEGS; leg++) {
+    smoothLeg(leg, 90, FEMUR_STAND, TIBIA_STAND, 20, 15);
+  }
+  delay(300);
+  Serial.println("Home reached.");
+}
+
+// ============================================================
+//  CENTER ALL — raw 90° for attaching horns
+// ============================================================
+void centerAll() {
+  for (int leg = 0; leg < NUM_LEGS; leg++) {
+    for (int j = 0; j < 3; j++) writeServo(leg, j, 90.0f);
+    curCoxa[leg] = curFemur[leg] = curTibia[leg] = 90.0f;
+    delay(20);
+  }
+  Serial.println("All servos at 90 deg.");
+}
+
+// ============================================================
+//  ONE TRIPOD STEP
+//
+//  swing[] legs: lift + sweep forward (spider step)
+//  stance[] legs: push back on ground (body moves forward)
+//
+//  Motion profile:
+//    coxa swing  — linear fwd during swing, linear back during stance
+//    femur lift  — sine bell curve peak at mid-step
+//    tibia comp  — opposes femur to keep foot trajectory smooth
+// ============================================================
+void tripodStep(const uint8_t swing[3], const uint8_t stance[3]) {
+
+  int   S  = STEP_SMOOTH;
+  int   D  = (CYCLE_MS / 2) / S;   // ms per sub-step
+  if (D < 5) D = 5;
+
+  for (int i = 1; i <= S; i++) {
+    float t    = (float)i / (float)S;          // 0→1
+    float arc  = sin(t * PI);                  // bell: 0→1→0
+
+    // ── SWING legs — lift and step forward ──────────────
+    float swingCoxa  = 90.0f + COXA_SWING * t;            // sweep fwd
+    float swingFemur = FEMUR_STAND - (float)FEMUR_LIFT * arc; // lift up
+    float swingTibia = TIBIA_STAND + (float)TIBIA_COMP * arc; // compensate
+
+    for (int k = 0; k < 3; k++) {
+      uint8_t leg = swing[k];
+      curCoxa[leg]  = swingCoxa;
+      curFemur[leg] = swingFemur;
+      curTibia[leg] = swingTibia;
+      writeServo(leg, 0, curCoxa[leg]);
+      writeServo(leg, 1, curFemur[leg]);
+      writeServo(leg, 2, curTibia[leg]);
+    }
+
+    // ── STANCE legs — push back, foot on ground ──────────
+    float stanceCoxa  = 90.0f + COXA_SWING * (1.0f - t); // push back
+    float stanceFemur = FEMUR_STAND;                       // stay flat
+    float stanceTibia = TIBIA_STAND;                       // stay flat
+
+    for (int k = 0; k < 3; k++) {
+      uint8_t leg = stance[k];
+      curCoxa[leg]  = stanceCoxa;
+      curFemur[leg] = stanceFemur;
+      curTibia[leg] = stanceTibia;
+      writeServo(leg, 0, curCoxa[leg]);
+      writeServo(leg, 1, curFemur[leg]);
+      writeServo(leg, 2, curTibia[leg]);
+    }
+
+    // read serial between steps (non-blocking)
+    readSerial();
+    delay(D);
+
+    if (!walkEnabled) return; // stop mid-step if commanded
+  }
+}
+
+// ============================================================
+//  SERIAL READ — non-blocking, called during walk
+// ============================================================
+void readSerial() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (inputBuf.length() > 0) {
+        handleSerial(inputBuf);
+        inputBuf = "";
+      }
+    } else {
+      inputBuf += c;
+    }
+  }
+}
+
+// ============================================================
+//  SERIAL COMMAND HANDLER
+// ============================================================
+void handleSerial(String cmd) {
+  cmd.trim();
+  cmd.toLowerCase();
+
+  if (cmd == "walk") {
+    walkEnabled = true;
+    Serial.println("Walk ON");
+    return;
+  }
+  if (cmd == "stop") {
+    walkEnabled = false;
+    goHome();
+    return;
+  }
+  if (cmd == "a90") {
+    walkEnabled = false;
+    centerAll();
+    return;
+  }
+  if (cmd == "home") {
+    walkEnabled = false;
+    goHome();
+    return;
+  }
+  if (cmd == "p") {
+    // print all trims
+    for (int leg = 0; leg < NUM_LEGS; leg++) {
+      Serial.print("Leg"); Serial.print(leg);
+      Serial.print(" coxa=");  Serial.print(TRIM[leg][0]);
+      Serial.print(" femur="); Serial.print(TRIM[leg][1]);
+      Serial.print(" tibia="); Serial.println(TRIM[leg][2]);
+    }
+    return;
+  }
+  if (cmd == "s") {
+    // print trim array
+    Serial.println("float TRIM[6][3] = {");
+    for (int leg = 0; leg < NUM_LEGS; leg++) {
+      Serial.print("  {");
+      Serial.print(TRIM[leg][0]); Serial.print(", ");
+      Serial.print(TRIM[leg][1]); Serial.print(", ");
+      Serial.print(TRIM[leg][2]);
+      Serial.println(leg < 5 ? "}," : "}");
+    }
+    Serial.println("};");
+    return;
+  }
+
+  // c<ch>+  c<ch>-  c<ch>=<angle>
+  // ch = global 0–17  (leg = ch/3, joint = ch%3)
+  if (cmd.length() > 1 && cmd[0] == 'c') {
+    int plusIdx = cmd.indexOf('+');
+    int minIdx  = cmd.indexOf('-', 1);
+    int eqIdx   = cmd.indexOf('=');
+
+    int   ch  = -1;
+    float ang = -1;
+
+    if (eqIdx > 0) {
+      ch  = cmd.substring(1, eqIdx).toInt();
+      ang = cmd.substring(eqIdx + 1).toFloat();
+      if (ch >= 0 && ch < 18) TRIM[ch/3][ch%3] = ang - 90.0f;
+    } else if (plusIdx > 0) {
+      ch  = cmd.substring(1, plusIdx).toInt();
+      if (ch >= 0 && ch < 18) { TRIM[ch/3][ch%3] += 1.0f; ang = 90.0f + TRIM[ch/3][ch%3]; }
+    } else if (minIdx > 0) {
+      ch  = cmd.substring(1, minIdx).toInt();
+      if (ch >= 0 && ch < 18) { TRIM[ch/3][ch%3] -= 1.0f; ang = 90.0f + TRIM[ch/3][ch%3]; }
+    }
+
+    if (ch >= 0 && ch < 18 && ang >= 0) {
+      writeServo(ch/3, ch%3, ang);
+      Serial.print("ch"); Serial.print(ch);
+      Serial.print(" → "); Serial.print(ang);
+      Serial.print(" deg  (trim "); Serial.print(TRIM[ch/3][ch%3]);
+      Serial.println(")");
+    }
+    return;
+  }
+
+  Serial.println("Commands: walk | stop | home | a90 | c<n>+ | c<n>- | c<n>=<deg> | p | s");
+}
+
+// ============================================================
+//  SETUP
+// ============================================================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println("====================================");
+  Serial.println("  HEXAPOD R1 — SMOOTH SPIDER WALK");
+  Serial.println("  PCA1=0x60 (L1-L3)");
+  Serial.println("  PCA2=0x41 (R1-R3)");
+  Serial.println("====================================");
+
+  Wire.begin();
+  Wire.setClock(400000);
+
+  pca1.begin(); pca2.begin();
+  pca1.setOscillatorFrequency(OSC_FREQ);
+  pca2.setOscillatorFrequency(OSC_FREQ);
+  pca1.setPWMFreq(PWM_FREQ);
+  pca2.setPWMFreq(PWM_FREQ);
+  delay(200);
+
+  // init current angles
+  for (int leg = 0; leg < NUM_LEGS; leg++) {
+    curCoxa[leg]  = 90.0f;
+    curFemur[leg] = (float)FEMUR_STAND;
+    curTibia[leg] = (float)TIBIA_STAND;
+  }
+
+  Serial.println("Centering all servos...");
+  centerAll();
+  delay(500);
+  Serial.println("Moving to home position...");
+  goHome();
+
+  Serial.println();
+  Serial.println("Type  walk  to start");
+  Serial.println("Type  stop  to stop");
+  Serial.println("Type  a90   to center for calibration");
+  Serial.println("Type  c3+   to increase ch3 by 1 degree");
+  Serial.println();
+}
+
+// ============================================================
+//  MAIN LOOP
+// ============================================================
+const uint8_t GRP_A[3] = {0, 2, 4};
+const uint8_t GRP_B[3] = {1, 3, 5};
+
+void loop() {
+  readSerial();
+
+  if (!walkEnabled) {
+    delay(50);
+    return;
+  }
+
+  // Phase A — Group A swings forward, Group B pushes back
+  tripodStep(GRP_A, GRP_B);
+
+  if (!walkEnabled) return;
+
+  // Phase B — Group B swings forward, Group A pushes back
+  tripodStep(GRP_B, GRP_A);
+}
