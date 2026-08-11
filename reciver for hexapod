@@ -1,0 +1,1492 @@
+#include <Wire.h>
+#include <SPI.h>
+
+#include <Adafruit_PWMServoDriver.h>
+
+#include <nRF24L01.h>
+#include <RF24.h>
+
+// =====================================================
+// NRF24
+// =====================================================
+
+#define NRF_CE  7
+#define NRF_CSN 8
+
+RF24 radio(
+  NRF_CE,
+  NRF_CSN
+);
+
+const byte ADDRESS[6] = "HEX01";
+
+// =====================================================
+// PCA9685
+// =====================================================
+
+Adafruit_PWMServoDriver PCA1(
+  0x40
+);
+
+Adafruit_PWMServoDriver PCA2(
+  0x41
+);
+
+// =====================================================
+// SERVO SETTINGS
+// =====================================================
+
+#define SERVO_FREQUENCY 50
+
+#define SERVO_MIN 110
+#define SERVO_MAX 510
+
+// =====================================================
+// MOTOR DRIVER PINS
+// =====================================================
+//
+// L298N #1
+// LEFT SIDE
+//
+// Motor A = Front Left
+// Motor B = Rear Left
+//
+// =====================================================
+
+#define L_ENA 3
+#define L_IN1 4
+#define L_IN2 5
+
+#define L_ENB 6
+#define L_IN3 9
+#define L_IN4 10
+
+// =====================================================
+// L298N #2
+// RIGHT SIDE
+//
+// Motor A = Front Right
+// Motor B = Rear Right
+//
+// =====================================================
+//
+// NOTE:
+// Nano has limited PWM pins.
+// EN pins on the second driver are handled
+// as digital enable for this baseline.
+//
+// =====================================================
+
+#define R_ENA A0
+#define R_IN1 A1
+#define R_IN2 A2
+
+#define R_ENB A3
+#define R_IN3 A6
+#define R_IN4 A7
+
+// =====================================================
+// PACKET
+// =====================================================
+
+struct ControlPacket
+{
+  int16_t leftX;
+  int16_t leftY;
+
+  int16_t rightX;
+  int16_t rightY;
+
+  uint8_t stand;
+  uint8_t sit;
+
+  uint8_t mode;
+
+  uint8_t emergencyStop;
+
+  uint16_t sequence;
+
+  uint16_t checksum;
+};
+
+ControlPacket packet;
+
+// =====================================================
+// FAILSAFE
+// =====================================================
+
+unsigned long lastPacketTime = 0;
+
+#define FAILSAFE_TIMEOUT 500
+
+// =====================================================
+// LEG STRUCTURE
+// =====================================================
+
+struct Leg
+{
+  Adafruit_PWMServoDriver* board;
+
+  uint8_t coxa;
+  uint8_t femur;
+  uint8_t tibia;
+
+  int coxaOffset;
+  int femurOffset;
+  int tibiaOffset;
+
+  bool reverseCoxa;
+  bool reverseFemur;
+  bool reverseTibia;
+};
+
+// =====================================================
+// SIX LEGS
+// =====================================================
+
+Leg legs[6] =
+{
+  // -----------------------------------------------
+  // LEG 1
+  // FRONT LEFT
+  // -----------------------------------------------
+
+  {
+    &PCA1,
+
+    0,
+    1,
+    2,
+
+    0,
+    0,
+    0,
+
+    false,
+    false,
+    false
+  },
+
+  // -----------------------------------------------
+  // LEG 2
+  // MIDDLE LEFT
+  // -----------------------------------------------
+
+  {
+    &PCA1,
+
+    3,
+    4,
+    5,
+
+    0,
+    0,
+    0,
+
+    false,
+    false,
+    false
+  },
+
+  // -----------------------------------------------
+  // LEG 3
+  // REAR LEFT
+  // -----------------------------------------------
+
+  {
+    &PCA1,
+
+    6,
+    7,
+    8,
+
+    0,
+    0,
+    0,
+
+    false,
+    false,
+    false
+  },
+
+  // -----------------------------------------------
+  // LEG 4
+  // FRONT RIGHT
+  // -----------------------------------------------
+
+  {
+    &PCA2,
+
+    0,
+    1,
+    2,
+
+    0,
+    0,
+    0,
+
+    true,
+    false,
+    false
+  },
+
+  // -----------------------------------------------
+  // LEG 5
+  // MIDDLE RIGHT
+  // -----------------------------------------------
+
+  {
+    &PCA2,
+
+    3,
+    4,
+    5,
+
+    0,
+    0,
+    0,
+
+    true,
+    false,
+    false
+  },
+
+  // -----------------------------------------------
+  // LEG 6
+  // REAR RIGHT
+  // -----------------------------------------------
+
+  {
+    &PCA2,
+
+    6,
+    7,
+    8,
+
+    0,
+    0,
+    0,
+
+    true,
+    false,
+    false
+  }
+};
+
+// =====================================================
+// ANGLE TO PWM
+// =====================================================
+
+uint16_t angleToPWM(
+  int angle
+)
+{
+  angle = constrain(
+    angle,
+    0,
+    180
+  );
+
+  return map(
+    angle,
+    0,
+    180,
+    SERVO_MIN,
+    SERVO_MAX
+  );
+}
+
+// =====================================================
+// SERVO WRITE
+// =====================================================
+
+void writeServo(
+  Adafruit_PWMServoDriver &board,
+  uint8_t channel,
+  int angle
+)
+{
+  angle = constrain(
+    angle,
+    0,
+    180
+  );
+
+  board.setPWM(
+    channel,
+    0,
+    angleToPWM(angle)
+  );
+}
+
+// =====================================================
+// WRITE LEG
+// =====================================================
+
+void writeLeg(
+  uint8_t index,
+  int coxa,
+  int femur,
+  int tibia
+)
+{
+  Leg &leg =
+    legs[index];
+
+  // -----------------------------------------------
+  // REVERSE
+  // -----------------------------------------------
+
+  if (leg.reverseCoxa)
+  {
+    coxa =
+      180 - coxa;
+  }
+
+  if (leg.reverseFemur)
+  {
+    femur =
+      180 - femur;
+  }
+
+  if (leg.reverseTibia)
+  {
+    tibia =
+      180 - tibia;
+  }
+
+  // -----------------------------------------------
+  // OFFSETS
+  // -----------------------------------------------
+
+  coxa +=
+    leg.coxaOffset;
+
+  femur +=
+    leg.femurOffset;
+
+  tibia +=
+    leg.tibiaOffset;
+
+  // -----------------------------------------------
+  // WRITE
+  // -----------------------------------------------
+
+  writeServo(
+    *leg.board,
+    leg.coxa,
+    coxa
+  );
+
+  writeServo(
+    *leg.board,
+    leg.femur,
+    femur
+  );
+
+  writeServo(
+    *leg.board,
+    leg.tibia,
+    tibia
+  );
+}
+
+// =====================================================
+// STAND
+// =====================================================
+
+void stand()
+{
+  for (
+    uint8_t i = 0;
+    i < 6;
+    i++
+  )
+  {
+    writeLeg(
+      i,
+      90,
+      90,
+      90
+    );
+  }
+}
+
+// =====================================================
+// SIT
+// =====================================================
+
+void sit()
+{
+  for (
+    uint8_t i = 0;
+    i < 6;
+    i++
+  )
+  {
+    writeLeg(
+      i,
+      90,
+      120,
+      145
+    );
+  }
+}
+
+// =====================================================
+// MOTOR HELPER
+// =====================================================
+
+void motorLeft(
+  int speed
+)
+{
+  speed =
+    constrain(
+      speed,
+      -255,
+      255
+    );
+
+  if (speed > 0)
+  {
+    digitalWrite(
+      L_IN1,
+      HIGH
+    );
+
+    digitalWrite(
+      L_IN2,
+      LOW
+    );
+
+    analogWrite(
+      L_ENA,
+      speed
+    );
+  }
+
+  else if (speed < 0)
+  {
+    digitalWrite(
+      L_IN1,
+      LOW
+    );
+
+    digitalWrite(
+      L_IN2,
+      HIGH
+    );
+
+    analogWrite(
+      L_ENA,
+      -speed
+    );
+  }
+
+  else
+  {
+    digitalWrite(
+      L_IN1,
+      LOW
+    );
+
+    digitalWrite(
+      L_IN2,
+      LOW
+    );
+
+    analogWrite(
+      L_ENA,
+      0
+    );
+  }
+
+  // -----------------------------------------------
+  // SECOND LEFT MOTOR
+  // -----------------------------------------------
+
+  if (speed > 0)
+  {
+    digitalWrite(
+      L_IN3,
+      HIGH
+    );
+
+    digitalWrite(
+      L_IN4,
+      LOW
+    );
+
+    analogWrite(
+      L_ENB,
+      speed
+    );
+  }
+
+  else if (speed < 0)
+  {
+    digitalWrite(
+      L_IN3,
+      LOW
+    );
+
+    digitalWrite(
+      L_IN4,
+      HIGH
+    );
+
+    analogWrite(
+      L_ENB,
+      -speed
+    );
+  }
+
+  else
+  {
+    digitalWrite(
+      L_IN3,
+      LOW
+    );
+
+    digitalWrite(
+      L_IN4,
+      LOW
+    );
+
+    analogWrite(
+      L_ENB,
+      0
+    );
+  }
+}
+
+// =====================================================
+// RIGHT MOTORS
+// =====================================================
+
+void motorRight(
+  int speed
+)
+{
+  speed =
+    constrain(
+      speed,
+      -255,
+      255
+    );
+
+  // -----------------------------------------------
+  // RIGHT MOTOR 1
+  // -----------------------------------------------
+
+  if (speed > 0)
+  {
+    digitalWrite(
+      R_IN1,
+      HIGH
+    );
+
+    digitalWrite(
+      R_IN2,
+      LOW
+    );
+  }
+
+  else if (speed < 0)
+  {
+    digitalWrite(
+      R_IN1,
+      LOW
+    );
+
+    digitalWrite(
+      R_IN2,
+      HIGH
+    );
+  }
+
+  else
+  {
+    digitalWrite(
+      R_IN1,
+      LOW
+    );
+
+    digitalWrite(
+      R_IN2,
+      LOW
+    );
+  }
+
+  // Enable
+
+  digitalWrite(
+    R_ENA,
+    speed != 0
+  );
+
+  // -----------------------------------------------
+  // RIGHT MOTOR 2
+  // -----------------------------------------------
+
+  if (speed > 0)
+  {
+    digitalWrite(
+      R_IN3,
+      HIGH
+    );
+
+    digitalWrite(
+      R_IN4,
+      LOW
+    );
+  }
+
+  else if (speed < 0)
+  {
+    digitalWrite(
+      R_IN3,
+      LOW
+    );
+
+    digitalWrite(
+      R_IN4,
+      HIGH
+    );
+  }
+
+  else
+  {
+    digitalWrite(
+      R_IN3,
+      LOW
+    );
+
+    digitalWrite(
+      R_IN4,
+      LOW
+    );
+  }
+
+  digitalWrite(
+    R_ENB,
+    speed != 0
+  );
+}
+
+// =====================================================
+// STOP WHEELS
+// =====================================================
+
+void stopWheels()
+{
+  motorLeft(0);
+
+  motorRight(0);
+}
+
+// =====================================================
+// DIFFERENTIAL DRIVE
+// =====================================================
+
+void driveWheels(
+  int throttle,
+  int steering
+)
+{
+  int left =
+    throttle + steering;
+
+  int right =
+    throttle - steering;
+
+  left =
+    map(
+      left,
+      -500,
+      500,
+      -255,
+      255
+    );
+
+  right =
+    map(
+      right,
+      -500,
+      500,
+      -255,
+      255
+    );
+
+  left =
+    constrain(
+      left,
+      -255,
+      255
+    );
+
+  right =
+    constrain(
+      right,
+      -255,
+      255
+    );
+
+  motorLeft(left);
+
+  motorRight(right);
+}
+
+// =====================================================
+// FORWARD GAIT
+// =====================================================
+
+void forwardGait(
+  int power
+)
+{
+  int step =
+    map(
+      abs(power),
+      0,
+      500,
+      5,
+      25
+    );
+
+  // -----------------------------------------------
+  // TRIPOD A
+  // -----------------------------------------------
+
+  writeLeg(
+    0,
+    90,
+    70,
+    110
+  );
+
+  writeLeg(
+    2,
+    90,
+    70,
+    110
+  );
+
+  writeLeg(
+    4,
+    90,
+    70,
+    110
+  );
+
+  delay(80);
+
+  // -----------------------------------------------
+  // TRIPOD A MOVE
+  // -----------------------------------------------
+
+  writeLeg(
+    0,
+    90,
+    90,
+    90 - step
+  );
+
+  writeLeg(
+    2,
+    90,
+    90,
+    90 - step
+  );
+
+  writeLeg(
+    4,
+    90,
+    90,
+    90 - step
+  );
+
+  delay(80);
+
+  // -----------------------------------------------
+  // TRIPOD B
+  // -----------------------------------------------
+
+  writeLeg(
+    1,
+    90,
+    70,
+    110
+  );
+
+  writeLeg(
+    3,
+    90,
+    70,
+    110
+  );
+
+  writeLeg(
+    5,
+    90,
+    70,
+    110
+  );
+
+  delay(80);
+
+  writeLeg(
+    1,
+    90,
+    90,
+    90 - step
+  );
+
+  writeLeg(
+    3,
+    90,
+    90,
+    90 - step
+  );
+
+  writeLeg(
+    5,
+    90,
+    90,
+    90 - step
+  );
+
+  delay(80);
+}
+
+// =====================================================
+// BACKWARD GAIT
+// =====================================================
+
+void backwardGait(
+  int power
+)
+{
+  int step =
+    map(
+      abs(power),
+      0,
+      500,
+      5,
+      25
+    );
+
+  writeLeg(
+    0,
+    90,
+    70,
+    80
+  );
+
+  writeLeg(
+    2,
+    90,
+    70,
+    80
+  );
+
+  writeLeg(
+    4,
+    90,
+    70,
+    80
+  );
+
+  delay(80);
+
+  writeLeg(
+    0,
+    90,
+    90,
+    90 + step
+  );
+
+  writeLeg(
+    2,
+    90,
+    90,
+    90 + step
+  );
+
+  writeLeg(
+    4,
+    90,
+    90,
+    90 + step
+  );
+
+  delay(80);
+
+  writeLeg(
+    1,
+    90,
+    70,
+    80
+  );
+
+  writeLeg(
+    3,
+    90,
+    70,
+    80
+  );
+
+  writeLeg(
+    5,
+    90,
+    70,
+    80
+  );
+
+  delay(80);
+
+  writeLeg(
+    1,
+    90,
+    90,
+    90 + step
+  );
+
+  writeLeg(
+    3,
+    90,
+    90,
+    90 + step
+  );
+
+  writeLeg(
+    5,
+    90,
+    90,
+    90 + step
+  );
+
+  delay(80);
+}
+
+// =====================================================
+// TURN LEFT
+// =====================================================
+
+void turnLeft(
+  int power
+)
+{
+  int amount =
+    map(
+      abs(power),
+      0,
+      500,
+      5,
+      20
+    );
+
+  writeLeg(
+    0,
+    90 - amount,
+    90,
+    90
+  );
+
+  writeLeg(
+    1,
+    90 - amount,
+    90,
+    90
+  );
+
+  writeLeg(
+    2,
+    90 - amount,
+    90,
+    90
+  );
+
+  writeLeg(
+    3,
+    90 + amount,
+    90,
+    90
+  );
+
+  writeLeg(
+    4,
+    90 + amount,
+    90,
+    90
+  );
+
+  writeLeg(
+    5,
+    90 + amount,
+    90,
+    90
+  );
+
+  delay(100);
+}
+
+// =====================================================
+// TURN RIGHT
+// =====================================================
+
+void turnRight(
+  int power
+)
+{
+  int amount =
+    map(
+      abs(power),
+      0,
+      500,
+      5,
+      20
+    );
+
+  writeLeg(
+    0,
+    90 + amount,
+    90,
+    90
+  );
+
+  writeLeg(
+    1,
+    90 + amount,
+    90,
+    90
+  );
+
+  writeLeg(
+    2,
+    90 + amount,
+    90,
+    90
+  );
+
+  writeLeg(
+    3,
+    90 - amount,
+    90,
+    90
+  );
+
+  writeLeg(
+    4,
+    90 - amount,
+    90,
+    90
+  );
+
+  writeLeg(
+    5,
+    90 - amount,
+    90,
+    90
+  );
+
+  delay(100);
+}
+
+// =====================================================
+// CHECKSUM
+// =====================================================
+
+uint16_t calculateChecksum()
+{
+  uint16_t sum = 0;
+
+  sum += packet.leftX;
+  sum += packet.leftY;
+
+  sum += packet.rightX;
+  sum += packet.rightY;
+
+  sum += packet.stand;
+  sum += packet.sit;
+  sum += packet.mode;
+
+  sum += packet.emergencyStop;
+
+  sum += packet.sequence;
+
+  return sum;
+}
+
+// =====================================================
+// VALIDATE PACKET
+// =====================================================
+
+bool packetIsValid()
+{
+  uint16_t received =
+    packet.checksum;
+
+  uint16_t calculated =
+    calculateChecksum();
+
+  return (
+    received ==
+    calculated
+  );
+}
+
+// =====================================================
+// PROCESS COMMAND
+// =====================================================
+
+void processCommand()
+{
+  // -----------------------------------------------
+  // EMERGENCY STOP
+  // -----------------------------------------------
+
+  if (
+    packet.emergencyStop
+  )
+  {
+    stopWheels();
+
+    stand();
+
+    return;
+  }
+
+  // -----------------------------------------------
+  // STAND
+  // -----------------------------------------------
+
+  if (
+    packet.stand
+  )
+  {
+    stopWheels();
+
+    stand();
+
+    return;
+  }
+
+  // -----------------------------------------------
+  // SIT
+  // -----------------------------------------------
+
+  if (
+    packet.sit
+  )
+  {
+    stopWheels();
+
+    sit();
+
+    return;
+  }
+
+  // -----------------------------------------------
+  // MODE 0 = WHEELS
+  // MODE 1 = LEGS
+  // -----------------------------------------------
+
+  if (
+    packet.mode == 0
+  )
+  {
+    // ---------------------------------------------
+    // WHEEL DRIVE
+    // ---------------------------------------------
+
+    driveWheels(
+      packet.leftY,
+      packet.leftX
+    );
+
+    // Keep legs standing
+    stand();
+  }
+
+  else
+  {
+    // ---------------------------------------------
+    // LEG MODE
+    // ---------------------------------------------
+
+    stopWheels();
+
+    if (
+      packet.leftY > 100
+    )
+    {
+      forwardGait(
+        packet.leftY
+      );
+    }
+
+    else if (
+      packet.leftY < -100
+    )
+    {
+      backwardGait(
+        packet.leftY
+      );
+    }
+
+    else if (
+      packet.leftX > 100
+    )
+    {
+      turnRight(
+        packet.leftX
+      );
+    }
+
+    else if (
+      packet.leftX < -100
+    )
+    {
+      turnLeft(
+        packet.leftX
+      );
+    }
+
+    else
+    {
+      stand();
+    }
+  }
+}
+
+void setupMotorPins()
+{
+  pinMode(
+    L_ENA,
+    OUTPUT
+  );
+
+  pinMode(
+    L_IN1,
+    OUTPUT
+  );
+
+  pinMode(
+    L_IN2,
+    OUTPUT
+  );
+
+  pinMode(
+    L_ENB,
+    OUTPUT
+  );
+
+  pinMode(
+    L_IN3,
+    OUTPUT
+  );
+
+  pinMode(
+    L_IN4,
+    OUTPUT
+  );
+
+  pinMode(
+    R_ENA,
+    OUTPUT
+  );
+
+  pinMode(
+    R_IN1,
+    OUTPUT
+  );
+
+  pinMode(
+    R_IN2,
+    OUTPUT
+  );
+
+  pinMode(
+    R_ENB,
+    OUTPUT
+  );
+
+  pinMode(
+    R_IN3,
+    OUTPUT
+  );
+
+  pinMode(
+    R_IN4,
+    OUTPUT
+  );
+
+  stopWheels();
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup()
+{
+  Serial.begin(
+    115200
+  );
+
+  // -----------------------------------------------
+  // I2C
+  // -----------------------------------------------
+
+  Wire.begin();
+
+  // -----------------------------------------------
+  // PCA9685
+  // -----------------------------------------------
+
+  PCA1.begin();
+
+  PCA2.begin();
+
+  PCA1.setPWMFreq(
+    SERVO_FREQUENCY
+  );
+
+  PCA2.setPWMFreq(
+    SERVO_FREQUENCY
+  );
+
+  delay(500);
+
+  
+
+  setupMotorPins();
+
+  
+
+  if (!radio.begin())
+  {
+    Serial.println(
+      "NRF24 ERROR"
+    );
+
+    while (1);
+  }
+
+  radio.setChannel(
+    108
+  );
+
+  radio.setDataRate(
+    RF24_250KBPS
+  );
+
+  radio.setPALevel(
+    RF24_PA_LOW
+  );
+
+  radio.setRetries(
+    5,
+    15
+  );
+
+  radio.openReadingPipe(
+    0,
+    ADDRESS
+  );
+
+  radio.startListening();
+
+  
+
+  stand();
+
+  stopWheels();
+
+  lastPacketTime =
+    millis();
+
+  Serial.println();
+  Serial.println(
+    "====="
+  );
+
+  Serial.println(
+    " ARDUINO NANO HEXAPOD RECEIVER"
+  );
+
+  Serial.println(
+    " 18 SERVOS + 4 WHEELS"
+  );
+
+  Serial.println(
+    "==="
+  );
+}
+
+
+void loop()
+{
+  
+
+  if (
+    radio.available()
+  )
+  {
+    radio.read(
+      &packet,
+      sizeof(packet)
+    );
+
+   
+
+    if (
+      packetIsValid()
+    )
+    {
+      lastPacketTime =
+        millis();
+
+      processCommand();
+
+      Serial.print(
+        "RX: "
+      );
+
+      Serial.println(
+        packet.sequence
+      );
+    }
+
+    else
+    {
+      Serial.println(
+        "INVALID PACKET"
+      );
+    }
+  }
+
+  
+
+  if (
+    millis() -
+    lastPacketTime >
+    FAILSAFE_TIMEOUT
+  )
+  {
+    stopWheels();
+
+    stand();
+
+    Serial.println(
+      "FAILSAFE"
+    );
+
+    lastPacketTime =
+      millis();
+  }
+
+  delay(5);
+}
