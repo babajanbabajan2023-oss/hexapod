@@ -1,0 +1,160 @@
+#include <SPI.h>
+#include <nRF24L01.h>
+#include <RF24.h>
+
+
+RF24 radio(9, 10);
+
+const byte ADDRESS[6] = "HEX01";
+
+#define LEFT_X   A0
+#define LEFT_Y   A1
+#define RIGHT_X  A2
+#define RIGHT_Y  A3
+
+
+#define BTN_STAND  2
+#define BTN_SIT    3
+#define BTN_MODE   4
+#define BTN_STOP   5
+
+struct ControlPacket
+{
+  int16_t leftX;
+  int16_t leftY;
+
+  int16_t rightX;
+  int16_t rightY;
+
+  uint8_t stand;
+  uint8_t sit;
+  uint8_t mode;
+
+  uint8_t emergencyStop;
+
+  uint16_t sequence;
+
+  uint16_t checksum;
+};
+
+ControlPacket packet;
+
+uint16_t sequenceNumber = 0;
+
+const int DEADZONE = 50;
+
+uint16_t calculateChecksum(ControlPacket &p)
+{
+  uint16_t sum = 0;
+
+  sum += p.leftX;
+  sum += p.leftY;
+
+  sum += p.rightX;
+  sum += p.rightY;
+
+  sum += p.stand;
+  sum += p.sit;
+  sum += p.mode;
+  sum += p.emergencyStop;
+
+  sum += p.sequence;
+
+  return sum;
+}
+
+int16_t readJoystick(uint8_t pin)
+{
+  int value = analogRead(pin);
+
+  value = map(value, 0, 1023, -500, 500);
+
+  if (abs(value) < DEADZONE)
+    value = 0;
+
+  return value;
+}
+
+
+void setup()
+{
+  Serial.begin(115200);
+
+  pinMode(BTN_STAND, INPUT_PULLUP);
+  pinMode(BTN_SIT, INPUT_PULLUP);
+  pinMode(BTN_MODE, INPUT_PULLUP);
+  pinMode(BTN_STOP, INPUT_PULLUP);
+
+  if (!radio.begin())
+  {
+    Serial.println("NRF24 NOT FOUND!");
+    while (1);
+  }
+
+  radio.setChannel(108);
+
+  radio.setDataRate(RF24_250KBPS);
+
+  radio.setPALevel(RF24_PA_LOW);
+
+  radio.setRetries(5, 15);
+
+  radio.openWritingPipe(ADDRESS);
+
+  radio.stopListening();
+
+  Serial.println();
+
+  Serial.println(" HEXAPOD TRANSMITTER READY");
+ 
+
+void loop()
+{
+  packet.leftX  = readJoystick(LEFT_X);
+  packet.leftY  = readJoystick(LEFT_Y);
+
+  packet.rightX = readJoystick(RIGHT_X);
+  packet.rightY = readJoystick(RIGHT_Y);
+
+  packet.stand = !digitalRead(BTN_STAND);
+  packet.sit   = !digitalRead(BTN_SIT);
+  packet.mode  = !digitalRead(BTN_MODE);
+
+  packet.emergencyStop = !digitalRead(BTN_STOP);
+
+  packet.sequence = sequenceNumber++;
+
+  packet.checksum = calculateChecksum(packet);
+
+  bool success = radio.write(
+    &packet,
+    sizeof(packet)
+  );
+
+
+  Serial.print("LX=");
+  Serial.print(packet.leftX);
+
+  Serial.print(" LY=");
+  Serial.print(packet.leftY);
+
+  Serial.print(" RX=");
+  Serial.print(packet.rightX);
+
+  Serial.print(" RY=");
+  Serial.print(packet.rightY);
+
+  Serial.print(" MODE=");
+  Serial.print(packet.mode);
+
+  Serial.print(" STOP=");
+  Serial.print(packet.emergencyStop);
+
+  Serial.print(" TX=");
+
+  Serial.println(
+    success ? "OK" : "FAIL"
+  );
+
+  delay(30);
+}
